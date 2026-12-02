@@ -27,6 +27,7 @@ from yarl import URL
 from . import hdrs
 from .base_protocol import BaseProtocol
 from .compression_utils import (
+    DEFAULT_MAX_DECOMPRESS_SIZE,
     HAS_BROTLI,
     HAS_ZSTD,
     BrotliDecompressor,
@@ -961,7 +962,12 @@ class DeflateBuffer:
 
     decompressor: Any
 
-    def __init__(self, out: StreamReader, encoding: Optional[str]) -> None:
+    def __init__(
+        self,
+        out: StreamReader,
+        encoding: Optional[str],
+        max_decompress_size: int = DEFAULT_MAX_DECOMPRESS_SIZE,
+    ) -> None:
         self.out = out
         self.size = 0
         out.total_compressed_bytes = self.size
@@ -985,6 +991,8 @@ class DeflateBuffer:
             self.decompressor = ZSTDDecompressor()
         else:
             self.decompressor = ZLibDecompressor(encoding=encoding)
+
+        self._max_decompress_size = max_decompress_size
 
     def set_exception(
         self,
@@ -1014,14 +1022,29 @@ class DeflateBuffer:
                 encoding=self.encoding, suppress_deflate_header=True
             )
 
+        # Decompressed data still buffered in ``out`` (not yet consumed by the
+        # reader) counts against the limit too. A chunked body feeds every
+        # chunk through a separate call while processing a single socket read,
+        # before flow control gets a chance to pause the transport, so a
+        # per-call limit alone would let many small chunks inflate without bound.
+        max_length = max(self._max_decompress_size - getattr(self.out, "_size", 0), 0)
+
         try:
-            chunk = self.decompressor.decompress_sync(chunk)
+            # Decompress with limit + 1 so we can detect if output exceeds limit
+            chunk = self.decompressor.decompress_sync(chunk, max_length=max_length + 1)
         except Exception:
             raise ContentEncodingError(
                 "Can not decode content-encoding: %s" % self.encoding
             )
 
         self._started_decoding = True
+
+        # Check if decompression limit was exceeded
+        if len(chunk) > max_length:
+            raise ContentEncodingError(
+                "Decompressed data exceeds the configured limit of %d bytes"
+                % self._max_decompress_size
+            )
 
         if chunk:
             self.out.feed_data(chunk, len(chunk))

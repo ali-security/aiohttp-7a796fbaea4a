@@ -3,6 +3,7 @@
 import asyncio
 import re
 import sys
+import zlib
 from contextlib import nullcontext
 from typing import Any, Dict, List
 from unittest import mock
@@ -15,6 +16,7 @@ from yarl import URL
 import aiohttp
 from aiohttp import http_exceptions, streams
 from aiohttp.base_protocol import BaseProtocol
+from aiohttp.compression_utils import DEFAULT_MAX_DECOMPRESS_SIZE
 from aiohttp.http_parser import (
     NO_EXTENSIONS,
     DeflateBuffer,
@@ -22,6 +24,7 @@ from aiohttp.http_parser import (
     HttpPayloadParser,
     HttpRequestParser,
     HttpRequestParserPy,
+    HttpResponseParser,
     HttpResponseParserPy,
     HttpVersion,
 )
@@ -579,6 +582,90 @@ def test_compression_unknown(parser: HttpRequestParser) -> None:
     messages, upgrade, tail = parser.feed_data(text)
     msg = messages[0][0]
     assert msg.compression is None
+
+
+def _compress_bomb(encoding: str, original: bytes) -> bytes:
+    if encoding == "deflate":
+        return zlib.compress(original)
+    if encoding == "gzip":
+        compressor = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
+        return compressor.compress(original) + compressor.flush()
+    if encoding == "br":
+        if brotli is None:
+            pytest.skip("brotli is not installed")
+        return brotli.compress(original, quality=1)  # type: ignore[no-any-return]
+    if zstandard is None:
+        pytest.skip("zstandard is not installed")
+    return zstandard.compress(original)
+
+
+@pytest.mark.parametrize("encoding", ["deflate", "gzip", "br", "zstd"])
+def test_request_decompression_bomb_is_capped(
+    parser: HttpRequestParser, encoding: str
+) -> None:
+    # CVE-2025-69223: a small compressed request body must not be inflated
+    # past the decompression limit.
+    original = b"A" * (DEFAULT_MAX_DECOMPRESS_SIZE + 2**20)
+    compressed = _compress_bomb(encoding, original)
+    assert len(compressed) < 2**20
+    text = (
+        b"POST /test HTTP/1.1\r\n"
+        b"Content-Length: %d\r\n"
+        b"Content-Encoding: %s\r\n\r\n" % (len(compressed), encoding.encode())
+    ) + compressed
+    messages, upgrade, tail = parser.feed_data(text)
+    payload = messages[0][1]
+
+    exc = payload.exception()
+    assert isinstance(exc, http_exceptions.ContentEncodingError)
+    assert "Decompressed data exceeds" in str(exc)
+    assert sum(len(b) for b in payload._buffer) <= DEFAULT_MAX_DECOMPRESS_SIZE
+
+
+@pytest.mark.parametrize("encoding", ["deflate", "gzip", "br", "zstd"])
+def test_request_chunked_decompression_bomb_is_capped(
+    parser: HttpRequestParser, encoding: str
+) -> None:
+    # CVE-2025-69223: splitting the compressed body over many small chunks
+    # keeps every single decompress call under the limit, but the data
+    # inflated from one read must still not grow past it.
+    original = b"A" * (2 * DEFAULT_MAX_DECOMPRESS_SIZE + 2**20)
+    compressed = _compress_bomb(encoding, original)
+    step = 64
+    body = b"".join(
+        b"%x\r\n%s\r\n" % (len(compressed[i : i + step]), compressed[i : i + step])
+        for i in range(0, len(compressed), step)
+    )
+    head = (
+        b"POST /test HTTP/1.1\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Content-Encoding: %s\r\n\r\n" % encoding.encode()
+    )
+    messages, upgrade, tail = parser.feed_data(head + body + b"0\r\n\r\n")
+    payload = messages[0][1]
+
+    exc = payload.exception()
+    assert isinstance(exc, http_exceptions.ContentEncodingError)
+    assert "Decompressed data exceeds" in str(exc)
+    assert sum(len(b) for b in payload._buffer) <= DEFAULT_MAX_DECOMPRESS_SIZE
+
+
+def test_response_decompression_bomb_is_capped(response: HttpResponseParser) -> None:
+    # CVE-2025-69223: the client side response parser is bounded as well.
+    original = b"A" * (DEFAULT_MAX_DECOMPRESS_SIZE + 2**20)
+    compressed = zlib.compress(original)
+    text = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: %d\r\n"
+        b"Content-Encoding: deflate\r\n\r\n" % len(compressed)
+    ) + compressed
+    messages, upgrade, tail = response.feed_data(text)
+    payload = messages[0][1]
+
+    exc = payload.exception()
+    assert isinstance(exc, http_exceptions.ContentEncodingError)
+    assert "Decompressed data exceeds" in str(exc)
+    assert sum(len(b) for b in payload._buffer) <= DEFAULT_MAX_DECOMPRESS_SIZE
 
 
 def test_url_connect(parser: Any) -> None:
@@ -1886,3 +1973,67 @@ class TestDeflateBuffer:
         dbuf.feed_eof()
 
         assert buf.at_eof()
+
+    @pytest.mark.parametrize(
+        "chunk_size",
+        [1024, 2**14, 2**16],  # 1KB, 16KB, 64KB
+        ids=["1KB", "16KB", "64KB"],
+    )
+    async def test_streaming_decompress_large_payload(
+        self, protocol: BaseProtocol, chunk_size: int
+    ) -> None:
+        """Test that large payloads decompress correctly when streamed in chunks.
+
+        This simulates real HTTP streaming where compressed data arrives in
+        small network chunks. Each chunk's decompressed output should be within
+        the max_decompress_size limit, allowing full recovery of the original data.
+        """
+        # Create a large payload (3MiB) that compresses well
+        original = b"A" * (3 * 2**20)
+        compressed = zlib.compress(original)
+
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+        dbuf = DeflateBuffer(buf, "deflate")
+
+        # Feed compressed data in chunks (simulating network streaming)
+        for i in range(0, len(compressed), chunk_size):
+            chunk = compressed[i : i + chunk_size]
+            dbuf.feed_data(chunk, len(chunk))
+
+        dbuf.feed_eof()
+
+        # Read all decompressed data
+        result = b"".join(buf._buffer)
+        assert len(result) == len(original)
+        assert result == original
+
+    async def test_unread_data_counts_towards_decompress_limit(
+        self, protocol: BaseProtocol
+    ) -> None:
+        # CVE-2025-69223: decompressed data the reader has not consumed yet
+        # counts against max_decompress_size, so feeding many small pieces
+        # cannot inflate past it; once the reader drains, decoding continues.
+        original = b"A" * 2**18
+        compressed = zlib.compress(original)
+        loop = asyncio.get_running_loop()
+
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=loop)
+        dbuf = DeflateBuffer(buf, "deflate", max_decompress_size=2**16)
+        result = bytearray()
+        for i in range(0, len(compressed), 16):
+            chunk = compressed[i : i + 16]
+            dbuf.feed_data(chunk, len(chunk))
+            result.extend(buf.read_nowait())
+        dbuf.feed_eof()
+        result.extend(buf.read_nowait())
+        assert result == original
+
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=loop)
+        dbuf = DeflateBuffer(buf, "deflate", max_decompress_size=2**16)
+        with pytest.raises(
+            http_exceptions.ContentEncodingError, match="Decompressed data exceeds"
+        ):
+            for i in range(0, len(compressed), 16):
+                chunk = compressed[i : i + 16]
+                dbuf.feed_data(chunk, len(chunk))
+        assert buf._size <= 2**16
